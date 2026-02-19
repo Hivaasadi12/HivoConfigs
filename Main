@@ -1,0 +1,821 @@
+import re
+import base64
+import json
+import random
+import socket
+import time
+import asyncio
+import httpx
+import ipaddress
+from collections import Counter
+from io import BytesIO
+
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.constants import ParseMode
+from telegram.request import HTTPXRequest
+
+from telethon import TelegramClient
+
+# --- تنظیمات اصلی ---
+API_ID = 27996365
+API_HASH = '458b1583f49640ea3a4ba8227f6d9b3a'
+SESSION_NAME = "config_king_user_session"   # سشن اکانت شخصی
+BOT_TOKEN = "توکن_ربات_خودت_اینجا"
+CHANNEL_USERNAME = "ConfigsHUB2"
+PROXY_URL = None
+ADMIN_ID = 0  # اگر خواستی لاگ ادمین بگیری، آیدی عددی خودت رو اینجا بذار
+
+# --- الگوی تشخیص کانفیگ‌ها ---
+CONFIG_REGEX = re.compile(
+    r'(vmess://[^\s]+|vless://[^\s]+|trojan://[^\s]+|ss://[^\s]+|hysteria://[^\s]+|tuic://[^\s]+)',
+    re.IGNORECASE
+)
+
+PROTOCOLS = ["vmess", "vless", "trojan", "ss", "hysteria", "tuic"]
+
+# --- گرافیک پریمیوم ---
+THEME = {
+    "header": (
+        "<b>╔══════════════════════════════════════╗</b>\n"
+        "<b>║            👑 CONFIG KING ULTRA       ║</b>\n"
+        "<b>╚══════════════════════════════════════╝</b>"
+    ),
+    "footer": "<b>⚡ Powered by CONFIG KING</b>",
+    "line": "<b>──────────────────────────────────────</b>",
+    "bullet": "➤",
+    "spark": "✨",
+    "warn": "⚠️",
+    "ok": "✅",
+    "fire": "🔥",
+    "star": "⭐"
+}
+
+WELCOME_VARIANTS = [
+    f"{THEME['spark']} <b>به قلمرو CONFIG KING خوش اومدی.</b>",
+    f"{THEME['fire']} <b>اینجا پادشاهی کانفیگ‌هاست، آماده‌ای تاج خودت رو بسازی؟</b>",
+    f"{THEME['star']} <b>هر تگ، یک امضا؛ هر کانفیگ، یک سرباز زیر فرمان تو.</b>",
+]
+
+# --- پرچم تصادفی (فقط به عنوان fallback در حالت حرفه‌ای) ---
+FAST_FLAGS = [
+    ("DE", "🇩🇪"), ("IT", "🇮🇹"), ("FR", "🇫🇷"),
+    ("NL", "🇳🇱"), ("TR", "🇹🇷"), ("US", "🇺🇸"),
+    ("GB", "🇬🇧"), ("AE", "🇦🇪"), ("FI", "🇫🇮"),
+    ("CA", "🇨🇦"), ("SE", "🇸🇪"), ("NO", "🇳🇴"),
+    ("PL", "🇵🇱"), ("ES", "🇪🇸"), ("CH", "🇨🇭")
+]
+
+def get_fast_flag():
+    return random.choice(FAST_FLAGS)
+
+# --- موتور پرچم‌گذاری هوشمند (نسخه سریع، تک API + کش) ---
+
+IP_COUNTRY_CACHE = {}    # ip -> country_code
+HOST_COUNTRY_CACHE = {}  # host -> country_code
+
+GEO_API_URL = "http://ip-api.com/json/{ip}?fields=status,countryCode"
+
+TLD_COUNTRY_MAP = {
+    "nl": "NL",
+    "fr": "FR",
+    "de": "DE",
+    "us": "US",
+    "uk": "GB",
+    "ir": "IR",
+    "ru": "RU",
+    "tr": "TR",
+    "ca": "CA",
+    "se": "SE",
+    "no": "NO",
+    "es": "ES",
+    "ch": "CH",
+    "it": "IT",
+    "pl": "PL",
+    "fi": "FI",
+    "ae": "AE",
+}
+
+def country_code_to_flag(cc: str) -> str:
+    try:
+        cc = cc.upper()
+        if len(cc) != 2:
+            return "🏳️"
+        return chr(ord(cc[0]) - 65 + 0x1F1E6) + chr(ord(cc[1]) - 65 + 0x1F1E6)
+    except Exception:
+        return "🏳️"
+
+def guess_country_from_tld(host: str):
+    try:
+        host = host.lower()
+        if ":" in host:
+            host = host.split(":", 1)[0]
+        parts = host.split(".")
+        if len(parts) < 2:
+            return None
+        tld = parts[-1]
+        return TLD_COUNTRY_MAP.get(tld)
+    except Exception:
+        return None
+
+async def fetch_country_fast(ip: str):
+    if ip in IP_COUNTRY_CACHE:
+        return IP_COUNTRY_CACHE[ip]
+
+    try:
+        async with httpx.AsyncClient(timeout=0.5) as client:
+            resp = await client.get(GEO_API_URL.format(ip=ip))
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            if data.get("status") != "success":
+                return None
+            cc = data.get("countryCode")
+            if cc and isinstance(cc, str) and len(cc) == 2:
+                cc = cc.upper()
+                IP_COUNTRY_CACHE[ip] = cc
+                return cc
+    except Exception:
+        return None
+    return None
+
+async def get_smart_flag_for_config(config: str) -> str:
+    _, fallback_flag = get_fast_flag()
+
+    host, port = parse_host_port_from_config(config)
+    if not host:
+        return fallback_flag
+
+    if host in HOST_COUNTRY_CACHE:
+        cc = HOST_COUNTRY_CACHE[host]
+        return country_code_to_flag(cc)
+
+    ip_candidate = None
+    try:
+        ipaddress.ip_address(host)
+        ip_candidate = host
+    except Exception:
+        ip_candidate = None
+
+    cc = None
+
+    if ip_candidate:
+        cc = await fetch_country_fast(ip_candidate)
+
+    if not cc:
+        cc = guess_country_from_tld(host)
+
+    if not cc:
+        return fallback_flag
+
+    HOST_COUNTRY_CACHE[host] = cc
+    return country_code_to_flag(cc)
+
+# --- داده‌های درون‌حافظه‌ای (پروفایل، XP، لاگ ساده) ---
+USERS = {}  # {user_id: {xp, level, total_builds, last_tag, fav_protocol, mix_uses}}
+LOGS = []   # لاگ ساده در حافظه
+
+def get_user(uid: int):
+    if uid not in USERS:
+        USERS[uid] = {
+            "xp": 0,
+            "level": 1,
+            "total_builds": 0,
+            "last_tag": None,
+            "fav_protocol": None,
+            "mix_uses": 0,
+        }
+    return USERS[uid]
+
+def add_xp(user, amount: int = 5):
+    user["xp"] += amount
+    new_level = max(1, user["xp"] // 50 + 1)
+    user["level"] = new_level
+
+def update_fav_protocol(user, proto: str):
+    user["fav_protocol"] = proto
+
+def log_event(text: str):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    LOGS.append(f"[{ts}] {text}")
+    if len(LOGS) > 200:
+        LOGS.pop(0)
+
+# --- تست سلامت ساده (Alive/Dead) ---
+def check_alive(host: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+def parse_host_port_from_config(config: str):
+    try:
+        if config.startswith("vmess://"):
+            raw = config.split("://")[1]
+            raw += "=" * (-len(raw) % 4)
+            data = json.loads(base64.b64decode(raw).decode("utf-8"))
+            host = data.get("add")
+            port = int(data.get("port", 0))
+            return host, port
+        else:
+            after_proto = config.split("://", 1)[1]
+            if "@" in after_proto:
+                after_at = after_proto.split("@", 1)[1]
+            else:
+                after_at = after_proto
+            host_port = after_at.split("?", 1)[0].split("/", 1)[0]
+            if ":" in host_port:
+                host, port = host_port.split(":", 1)
+                return host, int(port)
+    except Exception:
+        return None, None
+    return None, None
+
+# --- کیبورد اصلی ---
+def main_menu():
+    return ReplyKeyboardMarkup([
+        [KeyboardButton("🚀 ساخت کانفیگ سفارشی")],
+        [KeyboardButton("🎯 انتخاب پروتکل"), KeyboardButton("🧪 ساخت ترکیبی")],
+        [KeyboardButton("🌍 ساخت پرچم‌دار حرفه‌ای")],
+        [KeyboardButton("👤 پروفایل من"), KeyboardButton("📈 آمار سریع")],
+        [KeyboardButton("🧼 پاکسازی"), KeyboardButton("📖 راهنما")]
+    ], resize_keyboard=True)
+
+# --- استارت ---
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    user = update.effective_user
+    u = get_user(user.id)
+    welcome_line = random.choice(WELCOME_VARIANTS)
+
+    text = (
+        f"{THEME['header']}\n\n"
+        f"{welcome_line}\n\n"
+        f"{THEME['bullet']} از دل کانال <code>@{CHANNEL_USERNAME}</code>، "
+        f"برای تو کانفیگ‌های تگ‌خورده و (در صورت انتخاب) پرچم‌دار می‌سازیم.\n"
+        f"{THEME['bullet']} فقط تعداد پست و تگ رو بده، بقیه‌اش با ماست.\n\n"
+        f"{THEME['line']}\n"
+        f"{THEME['star']} <b>پروفایل تو:</b>\n"
+        f"  ├ لول: <code>{u['level']}</code>\n"
+        f"  ├ XP: <code>{u['xp']}</code>\n"
+        f"  └ مجموع ساخت‌ها: <code>{u['total_builds']}</code>\n\n"
+        f"{THEME['star']} <b>حالت‌ها:</b>\n"
+        f"  ├ {THEME['fire']} ساخت سریع از همه پروتکل‌ها (بدون پرچم)\n"
+        f"  ├ {THEME['ok']} فیلتر بر اساس پروتکل دلخواه (بدون پرچم)\n"
+        f"  ├ 🧪 ساخت ترکیبی (Mix)\n"
+        f"  └ 🌍 ساخت پرچم‌دار حرفه‌ای (Geo)\n\n"
+        f"{THEME['footer']}"
+    )
+    await update.message.reply_text(text, reply_markup=main_menu(), parse_mode=ParseMode.HTML)
+    log_event(f"User {user.id} started bot")
+
+# --- پروفایل من ---
+async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    u = get_user(user.id)
+    text = (
+        f"{THEME['header']}\n\n"
+        f"{THEME['spark']} <b>پروفایل تو</b>\n\n"
+        f"{THEME['bullet']} نام: <code>{user.full_name}</code>\n"
+        f"{THEME['bullet']} آیدی عددی: <code>{user.id}</code>\n\n"
+        f"{THEME['bullet']} لول: <code>{u['level']}</code>\n"
+        f"{THEME['bullet']} XP: <code>{u['xp']}</code>\n"
+        f"{THEME['bullet']} مجموع ساخت‌ها: <code>{u['total_builds']}</code>\n"
+        f"{THEME['bullet']} آخرین تگ: <code>{u['last_tag']}</code>\n"
+        f"{THEME['bullet']} پروتکل محبوب: <code>{u['fav_protocol']}</code>\n\n"
+        f"{THEME['footer']}"
+    )
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+# --- آمار سریع ---
+async def quick_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    u = get_user(user.id)
+    text = (
+        f"{THEME['line']}\n"
+        f"{THEME['spark']} <b>آمار سریع</b>\n\n"
+        f"{THEME['bullet']} مجموع ساخت‌های تو: <code>{u['total_builds']}</code>\n"
+        f"{THEME['bullet']} لول فعلی: <code>{u['level']}</code>\n"
+        f"{THEME['bullet']} XP فعلی: <code>{u['xp']}</code>\n"
+        f"{THEME['bullet']} آخرین تگ: <code>{u['last_tag']}</code>\n"
+        f"{THEME['bullet']} پروتکل محبوب: <code>{u['fav_protocol']}</code>\n\n"
+        f"{THEME['footer']}"
+    )
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+# --- راهنما ---
+async def guide(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        f"{THEME['header']}\n\n"
+        f"{THEME['spark']} <b>راهنمای CONFIG KING ULTRA</b>\n\n"
+        f"{THEME['bullet']} <b>🚀 ساخت کانفیگ سفارشی:</b>\n"
+        f"  └ از همه پروتکل‌ها، فقط با تگ (بدون پرچم).\n\n"
+        f"{THEME['bullet']} <b>🎯 انتخاب پروتکل:</b>\n"
+        f"  └ فقط یک پروتکل خاص را فیلتر و خروجی می‌دهد (بدون پرچم).\n\n"
+        f"{THEME['bullet']} <b>🧪 ساخت ترکیبی:</b>\n"
+        f"  └ ترکیب چند پروتکل مختلف در یک خروجی (بدون پرچم).\n\n"
+        f"{THEME['bullet']} <b>🌍 ساخت پرچم‌دار حرفه‌ای:</b>\n"
+        f"  └ همان ساخت سفارشی، اما با پرچم‌گذاری هوشمند کنار تگ.\n\n"
+        f"{THEME['bullet']} <b>👤 پروفایل من / 📈 آمار سریع:</b>\n"
+        f"  └ وضعیت و پیشرفت تو را نشان می‌دهند.\n\n"
+        f"{THEME['footer']}"
+    )
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+# --- هندل متن‌ها ---
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    data = context.user_data
+    user = update.effective_user
+    u = get_user(user.id)
+
+    if text == "🚀 ساخت کانفیگ سفارشی":
+        msg = (
+            f"{THEME['line']}\n"
+            f"{THEME['spark']} <b>حالت ساخت سریع (بدون پرچم) فعال شد.</b>\n\n"
+            f"{THEME['bullet']} چند پست آخر کانال اسکن شود؟\n"
+            f"{THEME['warn']} مثال: <code>100</code>\n"
+        )
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        data["mode"] = "build_limit"
+
+    elif text == "🎯 انتخاب پروتکل":
+        btns = [[KeyboardButton(p.upper()) for p in PROTOCOLS[i:i+3]] for i in range(0, len(PROTOCOLS), 3)]
+        msg = (
+            f"{THEME['line']}\n"
+            f"{THEME['spark']} <b>انتخاب پروتکل اختصاصی (بدون پرچم)</b>\n\n"
+            f"{THEME['bullet']} یکی از پروتکل‌های زیر را انتخاب کن:\n"
+        )
+        await update.message.reply_text(
+            msg,
+            reply_markup=ReplyKeyboardMarkup(btns, resize_keyboard=True),
+            parse_mode=ParseMode.HTML
+        )
+        data["mode"] = "choose_proto"
+
+    elif text == "🧪 ساخت ترکیبی":
+        msg = (
+            f"{THEME['line']}\n"
+            f"{THEME['spark']} <b>ساخت ترکیبی (Mix Builder) بدون پرچم</b>\n\n"
+            f"{THEME['bullet']} فرمت ورودی:\n"
+            f"  <code>vmess:30,vless:20,trojan:10</code>\n\n"
+            f"{THEME['warn']} فقط پروتکل‌های موجود: vmess, vless, trojan, ss, hysteria, tuic\n"
+        )
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        data["mode"] = "mix_input"
+
+    elif text == "🌍 ساخت پرچم‌دار حرفه‌ای":
+        msg = (
+            f"{THEME['line']}\n"
+            f"{THEME['spark']} <b>حالت پرچم‌دار حرفه‌ای (Geo Mode)</b>\n\n"
+            f"{THEME['bullet']} چند پست آخر کانال اسکن شود؟\n"
+            f"{THEME['warn']} مثال: <code>100</code>\n"
+        )
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        data["mode"] = "geo_build_limit"
+
+    elif text == "👤 پروفایل من":
+        await profile(update, context)
+
+    elif text == "📈 آمار سریع":
+        await quick_stats(update, context)
+
+    elif text == "📖 راهنما":
+        await guide(update, context)
+
+    elif text == "🧼 پاکسازی":
+        data.clear()
+        await update.message.reply_text(
+            f"{THEME['ok']} <b>حافظه موقت این گفتگو پاک شد.</b>",
+            reply_markup=main_menu(),
+            parse_mode=ParseMode.HTML
+        )
+
+    elif data.get("mode") == "build_limit" and text.isdigit():
+        data["limit"] = int(text)
+        await update.message.reply_text(
+            f"{THEME['spark']} <b>حالا نام تگ (مثلاً اسم خودت) را بفرست:</b>",
+            parse_mode=ParseMode.HTML
+        )
+        data["mode"] = "build_tag"
+
+    elif data.get("mode") == "build_tag":
+        tag = text
+        u["last_tag"] = tag
+        limit = data.get("limit", 50)
+        await process_configs_basic(update, context, limit, tag, "all", mix_mode=False, mix_plan=None)
+        data.clear()
+
+    elif data.get("mode") == "choose_proto" and text.lower() in PROTOCOLS:
+        data["proto"] = text.lower()
+        await update.message.reply_text(
+            f"{THEME['spark']} <b>تعداد پست برای اسکن {text.upper()}:</b>",
+            parse_mode=ParseMode.HTML
+        )
+        data["mode"] = "filter_limit"
+
+    elif data.get("mode") == "filter_limit" and text.isdigit():
+        data["limit"] = int(text)
+        await update.message.reply_text(
+            f"{THEME['spark']} <b>نام تگ نهایی را بفرست:</b>",
+            parse_mode=ParseMode.HTML
+        )
+        data["mode"] = "filter_tag"
+
+    elif data.get("mode") == "filter_tag":
+        tag = text
+        u["last_tag"] = tag
+        limit = data.get("limit", 50)
+        proto = data.get("proto")
+        update_fav_protocol(u, proto)
+        await process_configs_basic(update, context, limit, tag, proto, mix_mode=False, mix_plan=None)
+        data.clear()
+
+    elif data.get("mode") == "mix_input":
+        plan = parse_mix_plan(text)
+        if not plan:
+            await update.message.reply_text(
+                f"{THEME['warn']} <b>فرمت نامعتبر است.</b>\n"
+                f"مثال: <code>vmess:30,vless:20</code>",
+                parse_mode=ParseMode.HTML
+            )
+            return
+        data["mix_plan"] = plan
+        await update.message.reply_text(
+            f"{THEME['spark']} <b>نام تگ نهایی را بفرست:</b>",
+            parse_mode=ParseMode.HTML
+        )
+        data["mode"] = "mix_tag"
+
+    elif data.get("mode") == "mix_tag":
+        tag = text
+        u["last_tag"] = tag
+        plan = data.get("mix_plan")
+        u["mix_uses"] += 1
+        await process_configs_basic(update, context, limit=sum(plan.values()), tag=tag,
+                                    filter_proto="all", mix_mode=True, mix_plan=plan)
+        data.clear()
+
+    elif data.get("mode") == "geo_build_limit" and text.isdigit():
+        data["limit"] = int(text)
+        await update.message.reply_text(
+            f"{THEME['spark']} <b>حالا نام تگ (مثلاً اسم خودت) را بفرست:</b>",
+            parse_mode=ParseMode.HTML
+        )
+        data["mode"] = "geo_build_tag"
+
+    elif data.get("mode") == "geo_build_tag":
+        tag = text
+        u["last_tag"] = tag
+        limit = data.get("limit", 50)
+        await process_configs_geo(update, context, limit, tag)
+        data.clear()
+
+# --- پارس پلن Mix ---
+def parse_mix_plan(text: str):
+    try:
+        parts = text.replace(" ", "").split(",")
+        plan = {}
+        for p in parts:
+            if not p:
+                continue
+            proto, num = p.split(":", 1)
+            proto = proto.lower()
+            if proto not in PROTOCOLS:
+                return None
+            if not num.isdigit():
+                return None
+            plan[proto] = int(num)
+        if not plan:
+            return None
+        return plan
+    except Exception:
+        return None
+
+# --- موتور اصلی ساده (بدون پرچم، فقط تگ) ---
+async def process_configs_basic(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                                limit: int, tag: str, filter_proto: str,
+                                mix_mode: bool, mix_plan: dict | None):
+    user = update.effective_user
+    u = get_user(user.id)
+
+    status_msg = await update.message.reply_text(
+        f"{THEME['spark']} <b>در حال اسکن کانال @{CHANNEL_USERNAME}...</b>\n"
+        f"<code>[▒▒▒▒▒▒▒▒▒▒] 0%</code>",
+        parse_mode=ParseMode.HTML
+    )
+
+    configs_list = []
+    count = 1
+
+    proto_stats = {p: 0 for p in PROTOCOLS}
+
+    mix_counters = {}
+    if mix_mode and mix_plan:
+        mix_counters = {p: 0 for p in mix_plan.keys()}
+
+    client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+
+    try:
+        await client.start()
+
+        msgs_processed = 0
+        async for msg in client.iter_messages(CHANNEL_USERNAME, limit=limit):
+            if not msg.text:
+                continue
+
+            matches = CONFIG_REGEX.findall(msg.text)
+            for config in matches:
+                proto = config.split("://")[0].lower()
+                if proto not in PROTOCOLS:
+                    continue
+
+                proto_stats[proto] += 1
+
+                if mix_mode and mix_plan:
+                    if proto not in mix_plan:
+                        continue
+                    if mix_counters[proto] >= mix_plan[proto]:
+                        continue
+                else:
+                    if filter_proto != "all" and proto != filter_proto:
+                        continue
+
+                try:
+                    if proto == "vmess":
+                        raw = config.split("://")[1]
+                        raw += "=" * (-len(raw) % 4)
+                        c_data = json.loads(base64.b64decode(raw).decode('utf-8'))
+                        c_data["ps"] = f"{tag}_{count}"
+                        new_b64 = base64.b64encode(json.dumps(c_data).encode('utf-8')).decode('utf-8')
+                        final_cfg = f"vmess://{new_b64}"
+                    else:
+                        base = config.split('#')[0]
+                        final_cfg = f"{base}#{tag}_{count}"
+
+                    host, port = parse_host_port_from_config(final_cfg)
+                    alive_status = "❓"
+                    if host and port:
+                        alive = check_alive(host, port, timeout=0.5)
+                        alive_status = "✔" if alive else "✖"
+
+                    final_cfg = f"{final_cfg} |{alive_status}|"
+
+                    configs_list.append(final_cfg)
+                    count += 1
+
+                    if mix_mode and mix_plan:
+                        mix_counters[proto] += 1
+                        done = all(mix_counters[p] >= mix_plan[p] for p in mix_plan.keys())
+                        if done:
+                            break
+
+                except Exception:
+                    continue
+
+            msgs_processed += 1
+            if msgs_processed % max(1, limit // 10) == 0 or msgs_processed == limit:
+                percent = int((msgs_processed / limit) * 100)
+                percent = min(percent, 100)
+                bars = int(percent / 10)
+                bar_str = "█" * bars + "▒" * (10 - bars)
+                try:
+                    await status_msg.edit_text(
+                        f"{THEME['spark']} <b>در حال اسکن کانال @{CHANNEL_USERNAME}...</b>\n"
+                        f"<code>[{bar_str}] {percent}%</code>",
+                        parse_mode=ParseMode.HTML
+                    )
+                except Exception:
+                    pass
+
+            if mix_mode and mix_plan:
+                done = all(mix_counters[p] >= mix_plan[p] for p in mix_plan.keys())
+                if done:
+                    break
+
+        try:
+            await status_msg.edit_text(
+                f"{THEME['ok']} <b>اسکن کانال به پایان رسید.</b>\n"
+                f"<code>[██████████] 100%</code>",
+                parse_mode=ParseMode.HTML
+            )
+        except Exception:
+            pass
+
+    finally:
+        await client.disconnect()
+
+    if not configs_list:
+        await update.message.reply_text(
+            f"{THEME['warn']} <b>هیچ کانفیگ معتبری با این تنظیمات پیدا نشد.</b>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    u["total_builds"] += len(configs_list)
+    add_xp(u, amount=len(configs_list) // 5 + 5)
+
+    dominant_proto = max(proto_stats, key=lambda k: proto_stats[k]) if any(proto_stats.values()) else None
+
+    output = BytesIO('\n'.join(configs_list).encode('utf-8'))
+    output.name = f"{tag}_Configs.txt"
+
+    report_lines = []
+    report_lines.append(f"{THEME['bullet']} مجموع کانفیگ‌های استخراج‌شده: <code>{len(configs_list)}</code>")
+    if dominant_proto:
+        report_lines.append(f"{THEME['bullet']} پروتکل غالب در این اسکن: <code>{dominant_proto}</code>")
+    report_lines.append(f"{THEME['bullet']} لول فعلی تو: <code>{u['level']}</code>")
+    report_lines.append(f"{THEME['bullet']} XP فعلی تو: <code>{u['xp']}</code>")
+
+    caption = (
+        f"{THEME['header']}\n\n"
+        f"{THEME['ok']} <b>فایل اختصاصی شما آماده شد!</b>\n\n"
+        f"{THEME['bullet']} تگ انتخابی: <code>{tag}</code>\n"
+        f"{THEME['bullet']} فیلتر پروتکل: <code>{filter_proto if not mix_mode else 'MIX'}</code>\n\n"
+        + "\n".join(report_lines) +
+        f"\n\n{THEME['footer']}"
+    )
+
+    await update.message.reply_document(
+        document=output,
+        caption=caption,
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu()
+    )
+
+    log_event(f"User {user.id} built {len(configs_list)} configs (basic, mix={mix_mode})")
+
+    if ADMIN_ID and user.id != ADMIN_ID:
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    f"{THEME['spark']} <b>گزارش ساخت جدید</b>\n\n"
+                    f"{THEME['bullet']} کاربر: <code>{user.id}</code>\n"
+                    f"{THEME['bullet']} تعداد کانفیگ: <code>{len(configs_list)}</code>\n"
+                    f"{THEME['bullet']} تگ: <code>{tag}</code>\n"
+                    f"{THEME['bullet']} پروتکل: <code>{filter_proto if not mix_mode else 'MIX'}</code>\n"
+                ),
+                parse_mode=ParseMode.HTML
+            )
+        except Exception:
+            pass
+
+# --- موتور پرچم‌دار حرفه‌ای (دکمه‌ی جدا) ---
+async def process_configs_geo(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                              limit: int, tag: str):
+    user = update.effective_user
+    u = get_user(user.id)
+
+    status_msg = await update.message.reply_text(
+        f"{THEME['spark']} <b>در حال اسکن کانال @{CHANNEL_USERNAME} (Geo Mode)...</b>\n"
+        f"<code>[▒▒▒▒▒▒▒▒▒▒] 0%</code>",
+        parse_mode=ParseMode.HTML
+    )
+
+    configs_list = []
+    count = 1
+
+    proto_stats = {p: 0 for p in PROTOCOLS}
+
+    client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+
+    try:
+        await client.start()
+
+        msgs_processed = 0
+        async for msg in client.iter_messages(CHANNEL_USERNAME, limit=limit):
+            if not msg.text:
+                continue
+
+            matches = CONFIG_REGEX.findall(msg.text)
+            for config in matches:
+                proto = config.split("://")[0].lower()
+                if proto not in PROTOCOLS:
+                    continue
+
+                proto_stats[proto] += 1
+
+                try:
+                    flag = await get_smart_flag_for_config(config)
+
+                    if proto == "vmess":
+                        raw = config.split("://")[1]
+                        raw += "=" * (-len(raw) % 4)
+                        c_data = json.loads(base64.b64decode(raw).decode('utf-8'))
+                        c_data["ps"] = f"{flag} {tag}_{count}"
+                        new_b64 = base64.b64encode(json.dumps(c_data).encode('utf-8')).decode('utf-8')
+                        final_cfg = f"vmess://{new_b64}"
+                    else:
+                        base = config.split('#')[0]
+                        final_cfg = f"{base}#{flag} {tag}_{count}"
+
+                    host, port = parse_host_port_from_config(final_cfg)
+                    alive_status = "❓"
+                    if host and port:
+                        alive = check_alive(host, port, timeout=0.5)
+                        alive_status = "✔" if alive else "✖"
+
+                    final_cfg = f"{final_cfg} |{alive_status}|"
+
+                    configs_list.append(final_cfg)
+                    count += 1
+
+                except Exception:
+                    continue
+
+            msgs_processed += 1
+            if msgs_processed % max(1, limit // 10) == 0 or msgs_processed == limit:
+                percent = int((msgs_processed / limit) * 100)
+                percent = min(percent, 100)
+                bars = int(percent / 10)
+                bar_str = "█" * bars + "▒" * (10 - bars)
+                try:
+                    await status_msg.edit_text(
+                        f"{THEME['spark']} <b>در حال اسکن کانال @{CHANNEL_USERNAME} (Geo Mode)...</b>\n"
+                        f"<code>[{bar_str}] {percent}%</code>",
+                        parse_mode=ParseMode.HTML
+                    )
+                except Exception:
+                    pass
+
+        try:
+            await status_msg.edit_text(
+                f"{THEME['ok']} <b>اسکن کانال (Geo Mode) به پایان رسید.</b>\n"
+                f"<code>[██████████] 100%</code>",
+                parse_mode=ParseMode.HTML
+            )
+        except Exception:
+            pass
+
+    finally:
+        await client.disconnect()
+
+    if not configs_list:
+        await update.message.reply_text(
+            f"{THEME['warn']} <b>هیچ کانفیگ معتبری در Geo Mode پیدا نشد.</b>",
+            parse_mode=ParseMode.HTML
+        )
+    else:
+        u["total_builds"] += len(configs_list)
+        add_xp(u, amount=len(configs_list) // 5 + 5)
+
+        dominant_proto = max(proto_stats, key=lambda k: proto_stats[k]) if any(proto_stats.values()) else None
+
+        output = BytesIO('\n'.join(configs_list).encode('utf-8'))
+        output.name = f"{tag}_Geo_Configs.txt"
+
+        report_lines = []
+        report_lines.append(f"{THEME['bullet']} مجموع کانفیگ‌های استخراج‌شده: <code>{len(configs_list)}</code>")
+        if dominant_proto:
+            report_lines.append(f"{THEME['bullet']} پروتکل غالب در این اسکن: <code>{dominant_proto}</code>")
+        report_lines.append(f"{THEME['bullet']} لول فعلی تو: <code>{u['level']}</code>")
+        report_lines.append(f"{THEME['bullet']} XP فعلی تو: <code>{u['xp']}</code>")
+
+        caption = (
+            f"{THEME['header']}\n\n"
+            f"{THEME['ok']} <b>فایل پرچم‌دار حرفه‌ای شما آماده شد!</b>\n\n"
+            f"{THEME['bullet']} تگ انتخابی: <code>{tag}</code>\n"
+            f"{THEME['bullet']} حالت: <code>GEO</code>\n\n"
+            + "\n".join(report_lines) +
+            f"\n\n{THEME['footer']}"
+        )
+
+        await update.message.reply_document(
+            document=output,
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu()
+        )
+
+        log_event(f"User {user.id} built {len(configs_list)} configs (geo)")
+
+        if ADMIN_ID and user.id != ADMIN_ID:
+            try:
+                await context.bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=(
+                        f"{THEME['spark']} <b>گزارش ساخت Geo جدید</b>\n\n"
+                        f"{THEME['bullet']} کاربر: <code>{user.id}</code>\n"
+                        f"{THEME['bullet']} تعداد کانفیگ: <code>{len(configs_list)}</code>\n"
+                        f"{THEME['bullet']} تگ: <code>{tag}</code>\n"
+                        f"{THEME['bullet']} حالت: <code>GEO</code>\n"
+                    ),
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception:
+                pass
+
+# --- اجرای ربات ---
+if __name__ == "__main__":
+    # روی ترمکس حتماً یک بار نصب کن:
+    # pip install httpx telethon python-telegram-bot==20.7
+    request_handler = HTTPXRequest(connect_timeout=20.0, read_timeout=20.0, proxy_url=PROXY_URL)
+    app = ApplicationBuilder().token(BOT_TOKEN).request(request_handler).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+
+    print("✅ CONFIG KING ULTRA Running (Basic + Geo Mode)...")
+    app.run_polling()
